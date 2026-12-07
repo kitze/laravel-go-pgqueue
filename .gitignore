@@ -1,0 +1,13 @@
+# Binaries & build artifacts
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+
+# Environment & OS files
+.env
+.DS_Store
