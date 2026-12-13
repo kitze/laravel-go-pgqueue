@@ -2,9 +2,11 @@ package pgqueue
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,8 +20,10 @@ type Config struct {
 	// Pool backs the default PostgresStore when Store is nil.
 	Pool *pgxpool.Pool
 	// Store optionally supplies a custom Store (e.g., MemoryStore in tests).
-	// When both Store and Pool are nil, an in-memory store is used.
 	Store Store
+	// AllowMemoryStore explicitly opts into a process-local MemoryStore when
+	// neither Store nor Pool is configured (e.g. in tests or single-process dev).
+	AllowMemoryStore bool
 	// TableName overrides DefaultTableName ("jobs") for PostgresStore.
 	TableName string
 	// Concurrency overrides DefaultConcurrency (4).
@@ -30,6 +34,8 @@ type Config struct {
 	PollInterval time.Duration
 	// StaleLockDuration overrides DefaultStaleLockDuration (10m).
 	StaleLockDuration time.Duration
+	// LeaseRenewInterval overrides active lease renewal interval (defaults to StaleLockDuration / 3).
+	LeaseRenewInterval time.Duration
 	// ShutdownTimeout overrides DefaultShutdownTimeout (30s).
 	ShutdownTimeout time.Duration
 	// Backoff overrides the default ExponentialBackoff(5s, 30m).
@@ -69,19 +75,22 @@ func New(configure ...func(*Config)) *Package {
 func (p *Package) Register(app *laravel.Registrar) error {
 	env := app.Env()
 	cfg := Config{
-		TableName:         env.String("PGQUEUE_TABLE", DefaultTableName),
-		Concurrency:       env.Int("PGQUEUE_CONCURRENCY", DefaultConcurrency),
-		BatchSize:         env.Int("PGQUEUE_BATCH_SIZE", 0),
-		PollInterval:      parseDurationEnv(env.String("PGQUEUE_POLL_INTERVAL", ""), DefaultPollInterval),
-		StaleLockDuration: parseDurationEnv(env.String("PGQUEUE_STALE_LOCK", ""), DefaultStaleLockDuration),
-		ShutdownTimeout:   parseDurationEnv(env.String("PGQUEUE_SHUTDOWN_TIMEOUT", ""), DefaultShutdownTimeout),
-		RegisterTick:      env.Bool("PGQUEUE_REGISTER_TICK", false),
+		AllowMemoryStore:   env.Bool("PGQUEUE_ALLOW_MEMORY", false),
+		TableName:          env.String("PGQUEUE_TABLE", DefaultTableName),
+		Concurrency:        env.Int("PGQUEUE_CONCURRENCY", DefaultConcurrency),
+		BatchSize:          env.Int("PGQUEUE_BATCH_SIZE", 0),
+		PollInterval:       parseDurationEnv(env.String("PGQUEUE_POLL_INTERVAL", ""), DefaultPollInterval),
+		StaleLockDuration:  parseDurationEnv(env.String("PGQUEUE_STALE_LOCK", ""), DefaultStaleLockDuration),
+		LeaseRenewInterval: parseDurationEnv(env.String("PGQUEUE_LEASE_RENEW_INTERVAL", ""), 0),
+		ShutdownTimeout:    parseDurationEnv(env.String("PGQUEUE_SHUTDOWN_TIMEOUT", ""), DefaultShutdownTimeout),
+		RegisterTick:       env.Bool("PGQUEUE_REGISTER_TICK", false),
 	}
 	for _, fn := range p.configure {
 		if fn != nil {
 			fn(&cfg)
 		}
 	}
+	cfg.Types = slices.Clone(cfg.Types)
 
 	var store Store
 	switch {
@@ -93,20 +102,23 @@ func (p *Package) Register(app *laravel.Registrar) error {
 			return err
 		}
 		store = pgStore
-	default:
+	case cfg.AllowMemoryStore:
 		store = NewMemoryStore(WithMemoryClock(cfg.Clock))
+	default:
+		return ErrStoreNotConfigured
 	}
 
 	worker := NewWorker(store, WorkerConfig{
-		Concurrency:       cfg.Concurrency,
-		BatchSize:         cfg.BatchSize,
-		PollInterval:      cfg.PollInterval,
-		StaleLockDuration: cfg.StaleLockDuration,
-		ShutdownTimeout:   cfg.ShutdownTimeout,
-		Backoff:           cfg.Backoff,
-		Types:             cfg.Types,
-		Logger:            cfg.Logger,
-		Clock:             cfg.Clock,
+		Concurrency:        cfg.Concurrency,
+		BatchSize:          cfg.BatchSize,
+		PollInterval:       cfg.PollInterval,
+		StaleLockDuration:  cfg.StaleLockDuration,
+		LeaseRenewInterval: cfg.LeaseRenewInterval,
+		ShutdownTimeout:    cfg.ShutdownTimeout,
+		Backoff:            cfg.Backoff,
+		Types:              cfg.Types,
+		Logger:             cfg.Logger,
+		Clock:              cfg.Clock,
 	})
 	if cfg.RegisterHandlers != nil {
 		cfg.RegisterHandlers(worker)
@@ -147,8 +159,12 @@ func (p *Package) Store() Store { return p.store }
 // Worker returns the configured queue *Worker.
 func (p *Package) Worker() *Worker { return p.worker }
 
-// Config returns the active package Config.
-func (p *Package) Config() Config { return p.cfg }
+// Config returns a defensive copy of the active package Config.
+func (p *Package) Config() Config {
+	cfg := p.cfg
+	cfg.Types = slices.Clone(p.cfg.Types)
+	return cfg
+}
 
 // From returns the registered *Package from ctx.
 func From(ctx context.Context) *Package {
@@ -195,12 +211,15 @@ func (cmd *workCommand) Flags(flags *flag.FlagSet) {
 	flags.DurationVar(&cmd.poll, "poll", 0, "Override idle poll interval (e.g. 2s)")
 }
 
-func (cmd *workCommand) Run(ctx context.Context, c *console.Console) error {
+func (cmd *workCommand) buildWorker() *Worker {
 	w := cmd.pkg.Worker()
 	if cmd.concurrency > 0 || cmd.poll > 0 {
 		cfg := w.Config()
 		if cmd.concurrency > 0 {
 			cfg.Concurrency = cmd.concurrency
+			if cmd.pkg.Config().BatchSize <= 0 {
+				cfg.BatchSize = cmd.concurrency
+			}
 		}
 		if cmd.poll > 0 {
 			cfg.PollInterval = cmd.poll
@@ -215,6 +234,22 @@ func (cmd *workCommand) Run(ctx context.Context, c *console.Console) error {
 		w.mu.RUnlock()
 		w = custom
 	}
+	return w
+}
+
+func storeBackendName(store Store) string {
+	switch store.(type) {
+	case *PostgresStore:
+		return "postgres"
+	case *MemoryStore:
+		return "memory (process-local)"
+	default:
+		return "custom"
+	}
+}
+
+func (cmd *workCommand) Run(ctx context.Context, c *console.Console) error {
+	w := cmd.buildWorker()
 	if cmd.once {
 		n, err := w.RunOnce(ctx)
 		if err != nil {
@@ -226,12 +261,19 @@ func (cmd *workCommand) Run(ctx context.Context, c *console.Console) error {
 	if cmd.drain {
 		n, err := w.Drain(ctx, 1000)
 		if err != nil {
+			if errors.Is(err, ErrDrainLimitReached) {
+				c.Infof("Processed %d job(s) before reaching drain limit.", n)
+			}
 			return err
 		}
 		c.Successf("Drained %d job(s).", n)
 		return nil
 	}
-	c.Infof("Starting pgqueue worker (concurrency=%d, poll=%s)...", w.Config().Concurrency, w.Config().PollInterval)
+	if _, isMem := w.Store().(*MemoryStore); isMem && !cmd.pkg.Config().AllowMemoryStore {
+		return errors.New("pgqueue: refusing to run standalone pgqueue:work against process-local MemoryStore without AllowMemoryStore")
+	}
+	c.Infof("Starting pgqueue worker (backend=%s, concurrency=%d, poll=%s)...",
+		storeBackendName(w.Store()), w.Config().Concurrency, w.Config().PollInterval)
 	return w.Start(ctx)
 }
 

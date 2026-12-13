@@ -376,6 +376,7 @@ func TestLaravelPackageRegistration(t *testing.T) {
 
 	var ran atomic.Int32
 	pkg := New(func(c *Config) {
+		c.AllowMemoryStore = true
 		c.RegisterHandlers = func(w *Worker) {
 			w.Handle("ping", func(_ context.Context, _ Job) error {
 				ran.Add(1)

@@ -14,6 +14,7 @@ import (
 	mathrand "math/rand/v2"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Job lifecycle statuses stored in the queue table.
@@ -46,22 +47,35 @@ var (
 	ErrJobNotFound = errors.New("pgqueue: job not found")
 	// ErrNoHandler is returned when no handler is registered for a claimed job type.
 	ErrNoHandler = errors.New("pgqueue: no handler registered for job type")
+	// ErrNoHandlers is returned when a worker attempts to claim jobs without any registered handlers.
+	ErrNoHandlers = errors.New("pgqueue: no job handlers registered")
+	// ErrJobTypeMismatch is returned when enqueuing with an existing key that belongs to a different job type.
+	ErrJobTypeMismatch = errors.New("pgqueue: job key already exists with a different type")
+	// ErrLeaseLost is returned when a worker attempts to update or renew a job lease it no longer owns.
+	ErrLeaseLost = errors.New("pgqueue: job lease lost")
+	// ErrStoreNotConfigured is returned when Package.Register is called without Pool, Store, or AllowMemoryStore.
+	ErrStoreNotConfigured = errors.New("pgqueue: neither Pool nor Store is configured")
+	// ErrDrainLimitReached is returned when Drain reaches maxTicks without observing an empty queue.
+	ErrDrainLimitReached = errors.New("pgqueue: drain reached max ticks with due jobs remaining")
 )
+
+const staleLockExpiredError = "stale lock expired after max attempts"
 
 // Job represents a single durable job row.
 type Job struct {
-	ID          string          `json:"id"`
-	Key         string          `json:"key"`
-	Type        string          `json:"type"`
-	Status      string          `json:"status"`
-	Payload     json.RawMessage `json:"payload"`
-	Attempts    int             `json:"attempts"`
-	MaxAttempts int             `json:"maxAttempts"`
-	RunAt       time.Time       `json:"runAt"`
-	LockedAt    *time.Time      `json:"lockedAt,omitempty"`
-	LastError   *string         `json:"lastError,omitempty"`
-	CreatedAt   time.Time       `json:"createdAt"`
-	UpdatedAt   time.Time       `json:"updatedAt"`
+	ID           string          `json:"id"`
+	Key          string          `json:"key"`
+	Type         string          `json:"type"`
+	Status       string          `json:"status"`
+	Payload      json.RawMessage `json:"payload"`
+	Attempts     int             `json:"attempts"`
+	MaxAttempts  int             `json:"maxAttempts"`
+	RunAt        time.Time       `json:"runAt"`
+	LockedAt     *time.Time      `json:"lockedAt,omitempty"`
+	LeaseVersion int64           `json:"leaseVersion,omitempty"`
+	LastError    *string         `json:"lastError,omitempty"`
+	CreatedAt    time.Time       `json:"createdAt"`
+	UpdatedAt    time.Time       `json:"updatedAt"`
 }
 
 // DecodePayload unmarshals j.Payload into dst.
@@ -125,6 +139,13 @@ type Store interface {
 	Counts(ctx context.Context) ([]CountRow, error)
 }
 
+// LeaseRenewer is an optional Store extension that extends active job leases
+// while long-running handlers execute. Both PostgresStore and MemoryStore
+// implement LeaseRenewer.
+type LeaseRenewer interface {
+	Renew(ctx context.Context, job Job, now time.Time) (Job, error)
+}
+
 // BackoffFunc computes the retry delay after a failed attempt (1-indexed).
 type BackoffFunc func(attempt int) time.Duration
 
@@ -146,7 +167,11 @@ func ExponentialBackoff(base, maxDelay time.Duration) BackoffFunc {
 			return maxDelay
 		}
 		mult := float64(uint64(1) << shift)
-		d := time.Duration(float64(base) * mult)
+		scaled := float64(base) * mult
+		if scaled >= float64(maxDelay) || scaled <= 0 {
+			return maxDelay
+		}
+		d := time.Duration(scaled)
 		if d <= 0 || d > maxDelay {
 			return maxDelay
 		}
@@ -263,6 +288,21 @@ func newJobID() string {
 	return "job_" + hex.EncodeToString(b)
 }
 
+func escapeKeyType(jobType string) string {
+	if !strings.ContainsAny(jobType, `\:`) {
+		return jobType
+	}
+	var b strings.Builder
+	b.Grow(len(jobType) + 4)
+	for i := 0; i < len(jobType); i++ {
+		if jobType[i] == '\\' || jobType[i] == ':' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(jobType[i])
+	}
+	return b.String()
+}
+
 func normalizeEnqueue(opts EnqueueOptions, now time.Time) (key string, payload json.RawMessage, runAt time.Time, maxAttempts int, err error) {
 	jobType := strings.TrimSpace(opts.Type)
 	if jobType == "" {
@@ -270,10 +310,11 @@ func normalizeEnqueue(opts EnqueueOptions, now time.Time) (key string, payload j
 	}
 	key = strings.TrimSpace(opts.Key)
 	if key == "" {
+		escapedType := escapeKeyType(jobType)
 		if sub := strings.TrimSpace(opts.Subject); sub != "" {
-			key = jobType + ":" + sub
+			key = escapedType + ":" + sub
 		} else {
-			key = jobType + ":" + newJobID()
+			key = escapedType + ":" + newJobID()
 		}
 	}
 	payload, err = encodePayload(opts.Payload)
@@ -326,8 +367,14 @@ func encodePayload(p any) (json.RawMessage, error) {
 }
 
 func truncateError(msg string) string {
+	msg = strings.ReplaceAll(msg, "\x00", "?")
+	msg = strings.ToValidUTF8(msg, "?")
 	if len(msg) <= MaxErrorLength {
 		return msg
 	}
-	return msg[:MaxErrorLength]
+	n := MaxErrorLength
+	for n > 0 && !utf8.RuneStart(msg[n]) {
+		n--
+	}
+	return msg[:n]
 }

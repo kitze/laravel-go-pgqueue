@@ -3,6 +3,7 @@ package pgqueue
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -69,10 +70,21 @@ func lockedAtMatches(a, b *time.Time) bool {
 	return a.Equal(*b)
 }
 
+func ownsLease(stored *Job, claimed Job) bool {
+	if stored == nil || stored.Status != StatusRunning {
+		return false
+	}
+	if claimed.LeaseVersion > 0 {
+		return stored.LeaseVersion == claimed.LeaseVersion
+	}
+	return stored.LeaseVersion == 0 && lockedAtMatches(stored.LockedAt, claimed.LockedAt)
+}
+
 // Enqueue inserts a new job or re-arms a completed/failed job with the same Key.
-func (m *MemoryStore) Enqueue(_ context.Context, opts EnqueueOptions) (Job, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *MemoryStore) Enqueue(ctx context.Context, opts EnqueueOptions) (Job, error) {
+	if err := ctx.Err(); err != nil {
+		return Job{}, err
+	}
 
 	now := m.nowFunc().UTC()
 	key, payload, runAt, maxAttempts, err := normalizeEnqueue(opts, now)
@@ -81,8 +93,14 @@ func (m *MemoryStore) Enqueue(_ context.Context, opts EnqueueOptions) (Job, erro
 	}
 	jobType := strings.TrimSpace(opts.Type)
 
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	if existingID, ok := m.idByKey[key]; ok {
 		existing := m.byID[existingID]
+		if existing.Type != jobType {
+			return Job{}, fmt.Errorf("%w: key %q has type %q, got %q", ErrJobTypeMismatch, key, existing.Type, jobType)
+		}
 		if existing.Status == StatusDone || existing.Status == StatusFailed {
 			existing.Attempts = 0
 			existing.LastError = nil
@@ -113,10 +131,13 @@ func (m *MemoryStore) Enqueue(_ context.Context, opts EnqueueOptions) (Job, erro
 	return cloneJob(j), nil
 }
 
-// Claim leases up to opts.Limit due jobs ordered by runAt ascending.
-func (m *MemoryStore) Claim(_ context.Context, opts ClaimOptions) ([]Job, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+// Claim leases up to opts.Limit due jobs ordered by runAt ascending, id ascending.
+// Stale running jobs that have exhausted MaxAttempts are transitioned to failed
+// rather than reclaimed.
+func (m *MemoryStore) Claim(ctx context.Context, opts ClaimOptions) ([]Job, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	limit := opts.Limit
 	if limit <= 0 {
@@ -141,6 +162,9 @@ func (m *MemoryStore) Claim(_ context.Context, opts ClaimOptions) ([]Job, error)
 		}
 	}
 
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	candidates := make([]*Job, 0)
 	for _, j := range m.byID {
 		if typeFilter != nil {
@@ -148,14 +172,23 @@ func (m *MemoryStore) Claim(_ context.Context, opts ClaimOptions) ([]Job, error)
 				continue
 			}
 		}
-		if j.RunAt.After(now) {
+		if j.Status == StatusRunning && j.LockedAt != nil && j.LockedAt.Before(staleCutoff) {
+			if j.Attempts >= j.MaxAttempts {
+				msg := staleLockExpiredError
+				j.Status = StatusFailed
+				j.LockedAt = nil
+				j.LastError = &msg
+				j.UpdatedAt = now
+				continue
+			}
+			if !j.RunAt.After(now) {
+				candidates = append(candidates, j)
+			}
 			continue
 		}
-		due := j.Status == StatusQueued || (j.Status == StatusRunning && j.LockedAt != nil && j.LockedAt.Before(staleCutoff))
-		if !due {
-			continue
+		if j.Status == StatusQueued && !j.RunAt.After(now) {
+			candidates = append(candidates, j)
 		}
-		candidates = append(candidates, j)
 	}
 
 	sort.Slice(candidates, func(i, j int) bool {
@@ -176,6 +209,7 @@ func (m *MemoryStore) Claim(_ context.Context, opts ClaimOptions) ([]Job, error)
 	for _, j := range candidates {
 		locked := now
 		j.Attempts++
+		j.LeaseVersion++
 		j.LockedAt = &locked
 		j.Status = StatusRunning
 		j.UpdatedAt = now
@@ -184,38 +218,71 @@ func (m *MemoryStore) Claim(_ context.Context, opts ClaimOptions) ([]Job, error)
 	return out, nil
 }
 
-// Complete marks an owned running job as done.
-func (m *MemoryStore) Complete(_ context.Context, job Job, now time.Time) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if now.IsZero() {
-		now = m.nowFunc()
+// Renew extends the active lease timestamp of an owned running job without
+// changing its LeaseVersion.
+func (m *MemoryStore) Renew(ctx context.Context, job Job, now time.Time) (Job, error) {
+	if err := ctx.Err(); err != nil {
+		return Job{}, err
 	}
-	j, ok := m.byID[job.ID]
-	if !ok || j.Status != StatusRunning || !lockedAtMatches(j.LockedAt, job.LockedAt) {
-		return nil
-	}
-	j.LockedAt = nil
-	j.Status = StatusDone
-	j.UpdatedAt = now.UTC()
-	return nil
-}
-
-// Fail retries or dead-letters an owned running job.
-func (m *MemoryStore) Fail(_ context.Context, job Job, errMsg string, now time.Time, nextRunAt time.Time, forceDeadLetter bool) (bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	if now.IsZero() {
 		now = m.nowFunc()
 	}
 	now = now.UTC()
-	deadLettered := forceDeadLetter || job.Attempts >= job.MaxAttempts
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	j, ok := m.byID[job.ID]
-	if !ok || j.Status != StatusRunning || !lockedAtMatches(j.LockedAt, job.LockedAt) {
-		return deadLettered, nil
+	if !ok || !ownsLease(j, job) {
+		return Job{}, ErrLeaseLost
 	}
+	locked := now
+	j.LockedAt = &locked
+	j.UpdatedAt = now
+	return cloneJob(j), nil
+}
+
+// Complete marks an owned running job as done.
+func (m *MemoryStore) Complete(ctx context.Context, job Job, now time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if now.IsZero() {
+		now = m.nowFunc()
+	}
+	now = now.UTC()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	j, ok := m.byID[job.ID]
+	if !ok || !ownsLease(j, job) {
+		return ErrLeaseLost
+	}
+	j.LockedAt = nil
+	j.Status = StatusDone
+	j.UpdatedAt = now
+	return nil
+}
+
+// Fail retries or dead-letters an owned running job.
+func (m *MemoryStore) Fail(ctx context.Context, job Job, errMsg string, now time.Time, nextRunAt time.Time, forceDeadLetter bool) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if now.IsZero() {
+		now = m.nowFunc()
+	}
+	now = now.UTC()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	j, ok := m.byID[job.ID]
+	if !ok || !ownsLease(j, job) {
+		return false, ErrLeaseLost
+	}
+	deadLettered := forceDeadLetter || j.Attempts >= j.MaxAttempts
 	msg := truncateError(errMsg)
 	j.LastError = &msg
 	j.LockedAt = nil
@@ -230,18 +297,23 @@ func (m *MemoryStore) Fail(_ context.Context, job Job, errMsg string, now time.T
 }
 
 // Defer returns an owned running job to queued without consuming an attempt.
-func (m *MemoryStore) Defer(_ context.Context, job Job, until time.Time, now time.Time) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
+func (m *MemoryStore) Defer(ctx context.Context, job Job, until time.Time, now time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if now.IsZero() {
 		now = m.nowFunc()
 	}
+	now = now.UTC()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	j, ok := m.byID[job.ID]
-	if !ok || j.Status != StatusRunning || !lockedAtMatches(j.LockedAt, job.LockedAt) {
-		return nil
+	if !ok || !ownsLease(j, job) {
+		return ErrLeaseLost
 	}
-	attempts := job.Attempts - 1
+	attempts := j.Attempts - 1
 	if attempts < 0 {
 		attempts = 0
 	}
@@ -249,37 +321,45 @@ func (m *MemoryStore) Defer(_ context.Context, job Job, until time.Time, now tim
 	j.LockedAt = nil
 	j.RunAt = until.UTC()
 	j.Status = StatusQueued
-	j.UpdatedAt = now.UTC()
+	j.UpdatedAt = now
 	return nil
 }
 
 // Reschedule resets attempts and updates payload/runAt for an owned running job.
-func (m *MemoryStore) Reschedule(_ context.Context, job Job, until time.Time, payload any, now time.Time) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
+func (m *MemoryStore) Reschedule(ctx context.Context, job Job, until time.Time, payload any, now time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if now.IsZero() {
 		now = m.nowFunc()
 	}
+	now = now.UTC()
 	encoded, err := encodePayload(payload)
 	if err != nil {
 		return err
 	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	j, ok := m.byID[job.ID]
-	if !ok || j.Status != StatusRunning || !lockedAtMatches(j.LockedAt, job.LockedAt) {
-		return nil
+	if !ok || !ownsLease(j, job) {
+		return ErrLeaseLost
 	}
 	j.Attempts = 0
 	j.LockedAt = nil
 	j.Payload = encoded
 	j.RunAt = until.UTC()
 	j.Status = StatusQueued
-	j.UpdatedAt = now.UTC()
+	j.UpdatedAt = now
 	return nil
 }
 
 // ListDeadLetter returns failed jobs ordered newest first.
-func (m *MemoryStore) ListDeadLetter(_ context.Context, limit int) ([]Job, error) {
+func (m *MemoryStore) ListDeadLetter(ctx context.Context, limit int) ([]Job, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -305,16 +385,21 @@ func (m *MemoryStore) ListDeadLetter(_ context.Context, limit int) ([]Job, error
 }
 
 // ReplayDeadLetter moves a dead-lettered job back to queued with attempts reset to 0.
-func (m *MemoryStore) ReplayDeadLetter(_ context.Context, jobID string, runAt time.Time, now time.Time) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
+func (m *MemoryStore) ReplayDeadLetter(ctx context.Context, jobID string, runAt time.Time, now time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if now.IsZero() {
 		now = m.nowFunc()
 	}
+	now = now.UTC()
 	if runAt.IsZero() {
 		runAt = now
 	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	j, ok := m.byID[jobID]
 	if !ok || j.Status != StatusFailed {
 		return ErrJobNotFound
@@ -324,12 +409,15 @@ func (m *MemoryStore) ReplayDeadLetter(_ context.Context, jobID string, runAt ti
 	j.LastError = nil
 	j.LockedAt = nil
 	j.RunAt = runAt.UTC()
-	j.UpdatedAt = now.UTC()
+	j.UpdatedAt = now
 	return nil
 }
 
 // PurgeCompleted removes completed jobs updated before olderThan.
-func (m *MemoryStore) PurgeCompleted(_ context.Context, olderThan time.Time) (int64, error) {
+func (m *MemoryStore) PurgeCompleted(ctx context.Context, olderThan time.Time) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -345,7 +433,10 @@ func (m *MemoryStore) PurgeCompleted(_ context.Context, olderThan time.Time) (in
 }
 
 // Counts returns grouped counts by type and status.
-func (m *MemoryStore) Counts(_ context.Context) ([]CountRow, error) {
+func (m *MemoryStore) Counts(ctx context.Context) ([]CountRow, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
